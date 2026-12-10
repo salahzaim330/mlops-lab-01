@@ -25,11 +25,12 @@ import json
 import time
 from pathlib import Path
 from typing import Any, Optional
+from uuid import uuid4
 
 
 import joblib
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 
@@ -83,7 +84,7 @@ class PredictRequest(BaseModel):
     avg_session_minutes: float = Field(..., ge=0.0, le=500.0)
     plan_type: str
     region: str
-    request_id: Optional[str] = None
+    request_id: Optional[str] = Field(default=None, max_length=128)
 
 
 
@@ -199,6 +200,27 @@ def log_prediction(payload: dict[str, Any]) -> None:
 
 
 
+def resolve_request_id(
+    body_request_id: Optional[str],
+    header_request_id: Optional[str],
+) -> str:
+    """
+    Résout l'identifiant de corrélation d'une prédiction.
+
+    L'identifiant fourni dans le corps est prioritaire, puis celui de
+    l'en-tête HTTP ``X-Request-ID``. Si aucun identifiant valide n'est
+    fourni, un UUID v4 est généré.
+    """
+    for candidate in (body_request_id, header_request_id):
+        if candidate is not None:
+            normalized = candidate.strip()
+            if normalized:
+                return normalized
+
+    return str(uuid4())
+
+
+
 # ---------------------------------------------------------------------------
 # Endpoints FastAPI
 # ---------------------------------------------------------------------------
@@ -230,7 +252,11 @@ def health() -> dict[str, Any]:
 
 
 @app.post("/predict")
-def predict(req: PredictRequest) -> dict[str, Any]:
+def predict(
+    req: PredictRequest,
+    response: Response = None,
+    x_request_id: Optional[str] = Header(default=None, alias="X-Request-ID"),
+) -> dict[str, Any]:
     """
     Endpoint de prédiction de churn.
 
@@ -253,6 +279,8 @@ def predict(req: PredictRequest) -> dict[str, Any]:
     ------
     dict
         Résultat de la prédiction et métadonnées associées.
+        Contient toujours un `request_id`, obtenu du corps, de l'en-tête
+        `X-Request-ID` ou généré sous forme d'UUID v4.
 
 
     Exceptions
@@ -292,8 +320,10 @@ def predict(req: PredictRequest) -> dict[str, Any]:
     latency_ms = (time.perf_counter() - start) * 1000.0
 
 
+    request_id = resolve_request_id(req.request_id, x_request_id)
+
     out: dict[str, Any] = {
-        "request_id": req.request_id,
+        "request_id": request_id,
         "model_version": model_name,
         "prediction": pred,
         "probability": round(proba, 6),
@@ -302,6 +332,8 @@ def predict(req: PredictRequest) -> dict[str, Any]:
         "ts": int(time.time()),
     }
 
+    if response is not None:
+        response.headers["X-Request-ID"] = request_id
 
     log_prediction(out)
     return out
